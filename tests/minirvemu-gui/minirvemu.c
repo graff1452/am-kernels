@@ -1,0 +1,119 @@
+#include <am.h>
+#include <klib.h>
+#include <klib-macros.h>
+#include "vga_data.h"
+
+uint32_t PC = 0;
+uint32_t R[32];
+uint8_t M[1024 * 1024]; // 1 MB memory
+int halted = 0;
+uint32_t framebuffer[256][256]; // [y][x], holds 24-bit RGB values
+
+void load_program() 
+{
+  for (unsigned int i = 0; i < vga_bin_len; i++) 
+  {
+    M[i] = vga_bin[i];
+  }
+}
+
+void inst_cycle()
+{
+    uint32_t inst = M[PC] | (M[PC+1] << 8) | (M[PC+2] << 16) | (M[PC+3] << 24);
+
+    uint32_t opcode = inst & 0b1111111;          // bits [6:0],  7 bits
+    uint32_t rd     = (inst >> 7)  & 0b11111;  // bits [11:7], 5 bits
+    uint32_t funct3 = (inst >> 12) & 0b111;   // bits [14:12],3 bits
+    uint32_t rs1    = (inst >> 15) & 0b11111;  // bits [19:15],5 bits
+    uint32_t rs2    = (inst >> 20) & 0b11111;  // bits [24:20],5 bits (R-type/S-type only)
+//    uint32_t funct7 = (inst >> 25) & 0b1111111; // bits [31:25],7 bits (R-type only)
+    uint32_t imm_i = (int32_t)(inst) >> 20; // bits [31:20],12 bits (I-type only)
+    uint32_t imm_s = ((int32_t)(inst) >> 25 << 5) | ((inst >> 7) & 0b11111); // bits [31:25] and [11:7],12 bits (S-type only)
+    uint32_t imm_u = inst & 0xFFFFF000; // bits [31:12],20 bits (U-type only)
+
+    if (opcode == 0b0110011 && funct3 == 0b000) // ADD, R-type
+    {
+        R[rd] = R[rs1] + R[rs2];
+        PC += 4;
+    }
+    else if (opcode == 0b0010011 && funct3 == 0b000) // ADDI, I-type
+    {
+        R[rd] = R[rs1] + imm_i;
+        PC += 4;
+    }
+    else if (opcode == 0b0110111) // LUI, U-type
+    {
+        R[rd] = imm_u;
+        PC += 4;
+    }
+    else if (opcode == 0b1100111 && funct3 == 0b000) // JALR, I-type
+    {
+        uint32_t target = R[rs1] + imm_i;
+        R[rd] = PC + 4;                      
+        PC = target;
+    }
+    else if (opcode == 0b0000011 && funct3 == 0b010) // LW, I-type
+    {
+        R[rd] = M[R[rs1] + imm_i] | (M[R[rs1] + imm_i + 1] << 8) | (M[R[rs1] + imm_i + 2] << 16) | (M[R[rs1] + imm_i + 3] << 24);
+        PC += 4;
+    }
+    else if (opcode == 0b0000011 && funct3 == 0b100) // LBU, I-type
+    {
+        R[rd] = M[R[rs1] + imm_i];
+        PC += 4;
+    }
+    else if (opcode == 0b0100011 && funct3 == 0b010) // SW, S-type
+    {
+        uint32_t addr = R[rs1] + imm_s;
+        if (addr >= 0x20000000 && addr < 0x20040000) 
+        {
+            uint32_t offset = addr - 0x20000000;
+            uint32_t x = (offset >> 2) & 0xFF;
+            uint32_t y = (offset >> 10) & 0xFF;
+            framebuffer[y][x] = R[rs2] & 0xFFFFFF;
+        } 
+        else 
+        {
+            M[addr] = R[rs2] & 0xFF;
+            M[addr + 1] = (R[rs2] >> 8) & 0xFF;
+            M[addr + 2] = (R[rs2] >> 16) & 0xFF;
+            M[addr + 3] = (R[rs2] >> 24) & 0xFF;
+        }
+        PC += 4;
+    }
+    else if (opcode == 0b0100011 && funct3 == 0b000) // SB, S-type
+    {
+        M[R[rs1] + imm_s] = R[rs2] & 0xFF;
+        PC += 4;
+    }
+    else if (inst == 0x00100073) // EBREAK
+    {
+        if (R[10] == 0) {
+            printf("HIT GOOD TRAP\n");
+        } else {
+            printf("HIT BAD TRAP, a0 = %d\n", (int32_t)R[10]);
+        }
+        halted = 1;   // tell main() the program is done
+    }
+    R[0] = 0; // x0 is always zero
+}
+
+int main() {
+  ioe_init();
+  load_program();
+
+  long max_cycles = 5000000;
+  for (long i = 0; i < max_cycles && !halted; i++) {
+    inst_cycle();
+  }
+
+  // display the completed framebuffer
+  for (int y = 0; y < 256; y++) {
+    io_write(AM_GPU_FBDRAW, 0, y, framebuffer[y], 256, 1, false);
+  }
+  io_write(AM_GPU_FBDRAW, 0, 0, NULL, 0, 0, true);
+
+  while (1) {} // keep window open
+
+  return 0;
+}
